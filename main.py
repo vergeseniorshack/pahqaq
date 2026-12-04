@@ -1,0 +1,1152 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+"""
+================================================================================
+QUANTITATIVE TRADING SYSTEM — Main Entry Point & Event Bus
+================================================================================
+
+Regime-Switching Model: Dynamically routes between Arithmetic/Geometric Grid
+Trading (ranging markets) and Trend Following (trending markets).
+
+ARCHITECTURE (Strict Decoupling):
+    data/       → Market data ingestion & indicators (Sensors)
+    strategy/   → Multi-factor scoring & signal generation (Brain)
+    core/       → State machine & local double-entry ledger (Memory)
+    risk/       → Independent risk guard (Immune System)
+    execution/  → Exchange API routing & concurrency (Hands)
+
+DATA FLOW:
+    1. data/       → OHLCV candles streamed via WebSocket
+    2. data/       → Compute indicators (EMA, MACD, ADX, ATR, etc.)
+    3. strategy/   → RegimeDetector scores market (0=ranging, 1=trending)
+    4. strategy/   → GridStrategy OR TrendStrategy generates signal
+    5. core/       → StateMachine validates transition is allowed
+    6. risk/       → RiskGuard checks drawdown/exposure/position limits
+    7. execution/  → OrderManager dispatches to exchange
+    8. core/       → LedgerEngine records everything (double-entry)
+
+The Brain NEVER calls the Hands. main.py is the event bus.
+================================================================================
+"""
+
+import asyncio
+import json
+import logging
+import os
+import signal
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional
+
+# Load environment variables from .env
+from dotenv import load_dotenv
+load_dotenv()
+
+# --- Config ---
+from config.schema import AppConfig, load_app_config
+
+# --- Core ---
+from core.local_ledger import LedgerEngine, get_ledger
+from core.state_machine import StateTransition, SystemState, TradingStateMachine
+
+# --- Data ---
+from data.indicators import compute_all, ema as compute_ema, IndicatorBundle
+from data.market_data import MarketDataEngine
+
+# --- Strategy ---
+from strategy.signal import SignalAction, StrategySignal
+from strategy.grid_strategy import GridConfig, GridStatus, GridStrategy
+from strategy.trend_strategy import TrendState, TrendStrategy
+from strategy.regime_detector import (
+    MacroTrend,
+    MarketRegime,
+    RegimeDetector,
+    RegimeResult,
+    classify_macro_trend,
+)
+
+# --- Risk ---
+from risk.risk_guard import RiskGuard, RiskVerdict, Verdict
+
+# --- Execution ---
+from execution.exchange_client import ExchangeClient
+from execution.order_manager import OrderManager, GRID_BUY_PREFIXES
+
+# ---------------------------------------------------------------------------
+# Logging Setup
+# ---------------------------------------------------------------------------
+
+Path("logs").mkdir(exist_ok=True)
+
+# Rotating log files: new file every hour, keep 72 backups (3 days)
+from logging.handlers import TimedRotatingFileHandler
+
+file_handler = TimedRotatingFileHandler(
+    filename="logs/trading_system.log",
+    when="H",          # rotate hourly
+    interval=1,        # every 1 hour
+    backupCount=72,    # keep last 72 hours (3 days)
+    encoding="utf-8",
+)
+file_handler.setFormatter(logging.Formatter(
+    "%(asctime)s [%(levelname)-7s] %(name)s: %(message)s"
+))
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)-7s] %(name)s: %(message)s",
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        file_handler,
+    ],
+)
+logger = logging.getLogger("main")
+
+
+# ---------------------------------------------------------------------------
+# Configuration Loader
+# ---------------------------------------------------------------------------
+
+def load_config(config_path: str = "config/settings.json") -> dict:
+    """Load and validate system configuration (Pydantic schema → dict)."""
+    app_cfg = load_app_config(config_path)
+    return app_cfg.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# Trading System Orchestrator
+# ---------------------------------------------------------------------------
+
+class TradingSystem:
+    """
+    Top-level orchestrator for the entire trading system.
+
+    Wires together all components and runs the main event loop:
+        data → indicators → regime → strategy → state → risk → execution → ledger
+    """
+
+    def __init__(self, config: dict):
+        self.app_config: AppConfig = (
+            config if isinstance(config, AppConfig) else AppConfig.model_validate(config)
+        )
+        self.config = self.app_config.model_dump()
+        self.running = False
+
+        # --- Initialize Core ---
+        self.ledger: LedgerEngine = get_ledger()
+        self.state_machine = TradingStateMachine()
+
+        # --- Initialize Data ---
+        data_cfg = self.app_config.data
+        exchange_cfg = self.app_config.exchange
+        use_testnet = exchange_cfg.testnet
+        use_futures = exchange_cfg.market == "futures"
+
+        # REST API: testnet for orders, mainnet for live; WebSocket market data uses mainnet
+        if use_futures:
+            rest_url = "https://testnet.binancefuture.com" if use_testnet else "https://fapi.binance.com"
+            ws_url = "wss://fstream.binance.com/ws"
+        else:
+            rest_url = "https://testnet.binance.vision" if use_testnet else "https://api.binance.com"
+            ws_url = "wss://stream.binance.com:9443/ws"
+
+        self.primary_interval = data_cfg.primary_interval
+        self.trend_interval = data_cfg.trend_interval
+        self.grid_capital_pct = self.app_config.trading.grid_capital_pct
+        self.trend_capital_pct = self.app_config.trading.trend_capital_pct
+
+        self.data_engine = MarketDataEngine(
+            symbols=self.app_config.trading.symbols,
+            intervals=data_cfg.kline_intervals,
+            primary_interval=self.primary_interval,
+            max_klines_per_request=data_cfg.max_klines_per_request,
+            ws_reconnect_delay=data_cfg.ws_reconnect_delay_seconds,
+            testnet=use_testnet,
+            rest_base_url=rest_url,
+            ws_base_url=ws_url,
+        )
+
+        # --- Initialize Strategy ---
+        grid_cfg = self.app_config.strategy.grid_trading
+        trend_cfg = self.app_config.strategy.trend_following
+        regime_cfg = self.app_config.strategy.regime_detection
+        mf_cfg = self.app_config.strategy.multi_factor
+
+        # Placeholder capital; dynamically updated from live exchange equity at startup & every tick
+        fallback_eq = self.app_config.trading.fallback_equity
+        self._cached_live_equity: float = fallback_eq
+
+        self.macro_cfg = self.app_config.strategy.macro_filter
+
+        self.grid_strategy = GridStrategy(
+            grid_type=grid_cfg.type,
+            upper_bound_pct=grid_cfg.upper_bound_pct,
+            lower_bound_pct=grid_cfg.lower_bound_pct,
+            grid_levels=grid_cfg.grid_levels,
+            profit_per_grid_pct=grid_cfg.profit_per_grid_pct,
+            total_capital=fallback_eq * self.grid_capital_pct,
+            rebalance_threshold_pct=grid_cfg.rebalance_threshold_pct,
+            spot_mode=(grid_cfg.spot_mode and not use_futures),
+        )
+        self.grid_strategy.grid_stop_loss_pct = grid_cfg.stop_loss_pct
+
+        self.trend_strategy = TrendStrategy(
+            ema_fast=trend_cfg.ema_fast,
+            ema_slow=trend_cfg.ema_slow,
+            macd_signal_period=trend_cfg.macd_signal,
+            atr_period=trend_cfg.atr_period,
+            atr_multiplier=trend_cfg.atr_multiplier,
+            trailing_stop_atr_multiplier=trend_cfg.trailing_stop_atr_multiplier,
+            risk_per_trade_pct=trend_cfg.risk_per_trade_pct,
+            min_adx=trend_cfg.min_adx,
+            require_macd_confirm=trend_cfg.require_macd_confirm,
+            exit_on_ema_cross=trend_cfg.exit_on_ema_cross,
+            allow_short=trend_cfg.allow_short,
+        )
+
+        self.regime_detector = RegimeDetector(
+            weights=mf_cfg.weights,
+            adx_threshold=regime_cfg.adx_threshold,
+            volatility_window=regime_cfg.volatility_window,
+            volatility_percentile_low=regime_cfg.volatility_percentile_low,
+            volatility_percentile_high=regime_cfg.volatility_percentile_high,
+            lookback_periods=regime_cfg.lookback_periods,
+        )
+
+        # --- Initialize Risk ---
+        self.risk_guard = RiskGuard(
+            config=self.app_config.risk.model_dump(),
+            equity_provider=self._get_equity,
+            positions_provider=self._get_positions,
+            trade_history_provider=self._get_trade_history,
+        )
+
+        # --- Initialize Execution ---
+        if use_futures:
+            api_key = os.getenv("BINANCE_FUTURES_API_KEY", "") or os.getenv("BINANCE_TESTNET_API_KEY", "")
+            api_secret = os.getenv("BINANCE_FUTURES_API_SECRET", "") or os.getenv("BINANCE_TESTNET_API_SECRET", "")
+        else:
+            api_key = os.getenv(
+                "BINANCE_TESTNET_API_KEY" if use_testnet else "BINANCE_API_KEY", ""
+            ) or (exchange_cfg.testnet_api_key if use_testnet else exchange_cfg.api_key)
+            api_secret = os.getenv(
+                "BINANCE_TESTNET_API_SECRET" if use_testnet else "BINANCE_API_SECRET", ""
+            ) or (exchange_cfg.testnet_api_secret if use_testnet else exchange_cfg.api_secret)
+
+        if not api_key or api_key.startswith("your_") or api_key.startswith("YOUR_"):
+            logger.warning("  API keys not configured! Set them in .env file")
+            logger.warning("  cp .env.example .env  →  edit .env with your keys")
+
+        market_type = exchange_cfg.market
+        logger.info(
+            f"  Market: {market_type} | Testnet: {use_testnet} | "
+            f"Grid={self.primary_interval} ({self.grid_capital_pct*100:.0f}%) | "
+            f"Trend={self.trend_interval} ({self.trend_capital_pct*100:.0f}%)"
+        )
+
+        self.exchange_client = ExchangeClient(
+            api_key=api_key,
+            api_secret=api_secret,
+            testnet=use_testnet,
+            market=market_type,
+            recv_window=exchange_cfg.recv_window,
+            rate_limit_rps=exchange_cfg.rate_limit_rps,
+        )
+
+        self.order_manager = OrderManager(
+            exchange_client=self.exchange_client,
+            ledger_record_order=self._ledger_record_order,
+            ledger_order_open=self._ledger_order_open,
+            ledger_update_fill=self._ledger_update_fill,
+            ledger_record_trade_open=self._ledger_record_trade_open,
+            ledger_record_trade_close=self._ledger_record_trade_close,
+            ledger_register_grid=self._ledger_register_grid,
+            reconcile_interval=60.0,  # 60s REST fallback; primary fills come via User Data Stream WS
+            grid_profit_pct=grid_cfg.profit_per_grid_pct,
+            enable_user_stream=True,
+            symbols=self.app_config.trading.symbols,
+            # Grid fill persistence callbacks
+            ledger_grid_buy_fill=self._ledger_grid_buy_fill,
+            ledger_grid_sell_placed=self._ledger_grid_sell_placed,
+            ledger_grid_sell_filled=self._ledger_grid_sell_filled,
+            ledger_grid_reset_sell_placed=self._ledger_grid_reset_sell_placed,
+            ledger_get_pending_tp_fills=self._ledger_get_pending_tp_fills,
+            ledger_get_tp_attempted_tags=self._ledger_get_tp_attempted_tags,
+            ledger_get_grid_fill_by_sell_order=self._ledger_get_grid_fill_by_sell_order,
+            ledger_get_order_id_by_exchange=self._ledger_get_order_id_by_exchange,
+            on_trend_stop_filled=self._on_trend_stop_filled,
+        )
+
+        # --- Per-Symbol State ---
+        self._trend_states: Dict[str, TrendState] = {}
+        self._grid_configs: Dict[str, GridConfig] = {}
+        self._current_regime: Dict[str, MarketRegime] = {}
+        self._trend_paused_grid: Dict[str, bool] = {}
+        self._macro_trend: Dict[str, MacroTrend] = {}
+        self._macro_paused_grid: Dict[str, bool] = {}
+        self._macro_liquidated: Dict[str, bool] = {}
+
+        # --- Statistics ---
+        self._tick_count = 0
+        self._signal_count = 0
+        self._start_time: Optional[float] = None
+
+    # ------------------------------------------------------------------
+    # Ledger Callbacks (bridge between execution and core)
+    # ------------------------------------------------------------------
+
+    async def _get_equity_async(self) -> float:
+        """Return current total equity from exchange (live balances × prices) and refresh cache."""
+        try:
+            balances = await self.exchange_client.get_balances()
+            equity = 0.0
+            for b in balances:
+                if b.asset == "USDT":
+                    equity += b.total
+                else:
+                    sym = f"{b.asset}USDT"
+                    try:
+                        px = await self.exchange_client.get_ticker_price(sym)
+                        equity += b.total * px
+                    except Exception:
+                        pass
+            if equity > 0:
+                self._cached_live_equity = equity
+                return equity
+            return self._cached_live_equity or self.ledger.get_total_equity()
+        except Exception:
+            return self._cached_live_equity or self.ledger.get_total_equity()
+
+    def _get_equity(self) -> float:
+        """Sync wrapper for RiskGuard: returns latest live equity cache (or ledger fallback)."""
+        if self._cached_live_equity > 0:
+            return self._cached_live_equity
+        return self.ledger.get_total_equity()
+
+    def _on_trend_stop_filled(self, symbol: str, fill_price: float, fill_qty: float) -> None:
+        """Called by OrderManager when an exchange-side trend_sl_* order executes."""
+        old_state = self._trend_states.get(symbol)
+        if old_state and old_state.is_active and old_state.entry_price > 0:
+            pnl_pct = (fill_price - old_state.entry_price) / old_state.entry_price * 100.0
+            self.risk_guard.register_trade_result(pnl_pct)
+        self._trend_states[symbol] = TrendState.flat(symbol)
+        logger.info(f"Trend state reset to FLAT for {symbol} after exchange stop-loss @ {fill_price}")
+
+    def _get_positions(self) -> List[Dict]:
+        """Return open positions from the ledger."""
+        positions = self.ledger.get_all_positions()
+        return [
+            {
+                "symbol": p.symbol,
+                "quantity": p.quantity,
+                "avg_entry_price": p.avg_entry_price,
+                "current_price": p.current_mark_price or p.avg_entry_price,
+                "unrealized_pnl": p.unrealized_pnl or 0.0,
+            }
+            for p in positions
+        ]
+
+    def _get_trade_history(self, symbol: str) -> List[Dict]:
+        """Return recent trades for risk calculations."""
+        trades = self.ledger.get_trade_history(symbol=symbol, limit=50)
+        return [
+            {
+                "trade_id": t.trade_id,
+                "symbol": t.symbol,
+                "pnl_realized": t.pnl_realized or 0.0,
+                "status": t.status,
+                "entry_time": t.entry_time,
+            }
+            for t in trades
+        ]
+
+    def _ledger_record_order(self, trade_id, symbol, side, order_type, quantity, price=None, client_order_id=None, **kw):
+        """Record an order in the ledger (before API dispatch)."""
+        return self.ledger.record_order(
+            trade_id=trade_id,
+            symbol=symbol,
+            side=side,
+            order_type=order_type,
+            quantity=quantity,
+            price=price,
+            client_order_id=client_order_id,
+        )
+
+    def _ledger_order_open(self, order_id, exchange_order_id):
+        """Update order status to OPEN after exchange confirms placement."""
+        self.ledger.update_order_open(order_id, exchange_order_id)
+
+    def _ledger_update_fill(self, order_id, exchange_order_id, filled_quantity, fill_price, fee=0.0):
+        """Update order fill in the ledger."""
+        self.ledger.update_order_fill(
+            order_id=order_id,
+            exchange_order_id=exchange_order_id,
+            filled_quantity=filled_quantity,
+            fill_price=fill_price,
+            fee=fee,
+        )
+
+    def _ledger_register_grid(self, trade_id, symbol):
+        """Register a grid as a trade container (no journal entries)."""
+        return self.ledger.register_grid_trade(trade_id, symbol)
+
+    # ----- Grid fill persistence callbacks (DB-backed, survive restarts) -----
+
+    def _ledger_grid_buy_fill(self, trade_id, symbol, exchange_order_id, buy_price, buy_qty, buy_time, profit_pct):
+        """Persist a BUY fill to the grid_fills table."""
+        return self.ledger.record_grid_fill(
+            trade_id=trade_id, symbol=symbol, exchange_order_id=exchange_order_id,
+            buy_price=buy_price, buy_qty=buy_qty, buy_time=buy_time,
+            profit_pct=profit_pct,
+        )
+
+    def _ledger_grid_sell_placed(self, trade_id, sell_order_id, sell_client_order_id):
+        """Mark sell (TP) as placed in grid_fills."""
+        self.ledger.grid_fill_set_sell_placed(trade_id, sell_order_id, sell_client_order_id)
+
+    def _ledger_grid_sell_filled(self, trade_id, sell_fill_price, sell_fill_time):
+        """Mark sell (TP) as filled in grid_fills."""
+        self.ledger.grid_fill_set_sell_filled(trade_id, sell_fill_price, sell_fill_time)
+
+    def _ledger_grid_reset_sell_placed(self, trade_id):
+        """Reset sell_placed to FALSE (TP order gone from exchange)."""
+        self.ledger.grid_fill_reset_sell_placed(trade_id)
+
+    def _ledger_get_pending_tp_fills(self, symbol=None):
+        """Query fills where sell_filled=FALSE."""
+        return self.ledger.get_pending_tp_fills(symbol)
+
+    def _ledger_get_tp_attempted_tags(self, symbol=None):
+        """Get all TP tags for seeding cache."""
+        return self.ledger.get_tp_attempted_tags(symbol)
+
+    def _ledger_get_grid_fill_by_sell_order(self, sell_order_id):
+        """Find a grid fill record by its sell order ID."""
+        return self.ledger.get_grid_fill_by_sell_order(sell_order_id)
+
+    def _ledger_get_order_id_by_exchange(self, exchange_order_id):
+        """Look up order_id by exchange_order_id."""
+        return self.ledger.get_order_id_by_exchange_id(exchange_order_id)
+
+    def _ledger_record_trade_open(self, trade_id, symbol, side, quantity, price, fee=0.0, slippage=0.0):
+        """Record trade open in the ledger."""
+        self.ledger.record_trade_open(
+            trade_id=trade_id,
+            symbol=symbol,
+            side=side,
+            quantity=quantity,
+            price=price,
+            fee=fee,
+            slippage=slippage,
+        )
+
+    def _ledger_record_trade_close(self, trade_id, exit_price, fee=0.0, slippage=0.0):
+        """Record trade close in the ledger."""
+        return self.ledger.record_trade_close(
+            trade_id=trade_id,
+            exit_price=exit_price,
+            fee=fee,
+            slippage=slippage,
+        )
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    async def start(self):
+        """Start all components and enter the main event loop."""
+        logger.info("=" * 60)
+        logger.info(" OPENQUANT v2.0 — Parallel Dual-Engine (Binance Spot)")
+        logger.info("=" * 60)
+        self._start_time = time.time()
+
+        symbols = self.app_config.trading.symbols
+
+        # 1. Start exchange client & cache real symbol filters (tick/lot/minNotional)
+        await self.exchange_client.start()
+        await self.exchange_client.load_symbol_info(symbols)
+        for sym in symbols:
+            self.ledger.ensure_symbol_accounts(sym)
+
+        # 2. Non-destructive startup sync: align ledger equity via adjustment entry
+        try:
+            balances = await self.exchange_client.get_balances()
+            usdt_bal = sum(b.total for b in balances if b.asset == "USDT")
+            total_equity = usdt_bal
+
+            for sym in symbols:
+                base = self.exchange_client.get_symbol_info(sym).base_asset
+                try:
+                    px = await self.exchange_client.get_ticker_price(sym)
+                except Exception:
+                    px = 0.0
+                qty = sum(b.total for b in balances if b.asset == base)
+                total_equity += qty * px
+                logger.info(f"  Exchange: {qty:.4f} {base} @ ${px:.5f} = ${qty*px:.2f}")
+
+            logger.info(f"  Exchange: ${usdt_bal:.2f} USDT | Total equity: ${total_equity:.2f}")
+
+            if total_equity > 0:
+                self._cached_live_equity = total_equity
+                self.ledger.reconcile_equity(total_equity)
+                self.grid_strategy.total_capital = total_equity * self.grid_capital_pct
+                logger.info(
+                    f"  Ledger reconciled (history preserved): ${total_equity:.2f} "
+                    f"(grid budget=${self.grid_strategy.total_capital:.2f})"
+                )
+        except Exception as e:
+            logger.warning(f"  Could not sync with exchange: {e}. Using ledger/fallback.")
+            total_equity = self.ledger.get_total_equity()
+            if total_equity <= 0:
+                total_equity = self.app_config.trading.fallback_equity
+                self.ledger.reconcile_equity(total_equity)
+            self._cached_live_equity = total_equity
+            self.grid_strategy.total_capital = total_equity * self.grid_capital_pct
+
+        # 3. Sync RiskGuard baseline AFTER live equity is known
+        self._initial_equity = self._cached_live_equity
+        self._equity_stop_pct = self.app_config.risk.max_drawdown_pct
+        self.risk_guard.sync_baseline(self._initial_equity)
+        logger.info(
+            f"  Equity stop-loss: ${self._initial_equity:.2f} × "
+            f"(1 - {self._equity_stop_pct}%) = "
+            f"${self._initial_equity * (1 - self._equity_stop_pct/100):.2f}"
+        )
+
+        # 4. Startup cleanup: cancel ONLY stale grid buy orders (grid_/co_/rebuy_)
+        logger.info("Running startup cleanup...")
+        for symbol in symbols:
+            try:
+                cancelled, preserved = await self.order_manager._cancel_orders_by_prefix(
+                    symbol, GRID_BUY_PREFIXES
+                )
+                logger.info(
+                    f"  Cleaned {symbol}: cancelled {cancelled} grid orders, "
+                    f"preserved {preserved} (TP + trend + manual)"
+                )
+            except Exception as e:
+                logger.debug(f"  No old orders to clear for {symbol}: {e}")
+        logger.info("Startup cleanup complete")
+
+        # 5. Sync TP status FIRST, then start OrderManager (seeds fresh cache + WS),
+        #    then recover any pending TP fills.
+        logger.info("Syncing TP order status with exchange...")
+        try:
+            corrected = await self.order_manager.sync_tp_orders()
+            if corrected:
+                logger.info(f"  Corrected {corrected} stale TP flags")
+        except Exception as e:
+            logger.error(f"TP sync failed: {e}")
+
+        await self.order_manager.start()
+
+        logger.info("Recovering pending TP fills...")
+        try:
+            recovered = await self.order_manager.recover_pending_tp_fills()
+            if recovered:
+                logger.info(f"  Recovered {recovered} TP orders from previous session")
+        except Exception as e:
+            logger.error(f"TP recovery failed: {e}")
+
+        # 6. Start data engine (fetches historical + opens WebSocket)
+        self.state_machine.transition(StateTransition.DATA_READY)
+        await self.data_engine.start()
+
+        logger.info("Warming up indicators...")
+        await asyncio.sleep(5)
+
+        self.running = True
+        logger.info("Trading system started. Entering main loop.")
+
+        # --- Main Event Loop ---
+        await self._main_loop()
+
+    async def stop(self):
+        """Gracefully shut down all components."""
+        logger.info("Shutting down...")
+        self.running = False
+        self.state_machine.shutdown()
+
+        # Save shutdown timestamp for next startup reconciliation
+        self.ledger.set_metadata("last_shutdown", datetime.now(timezone.utc).isoformat())
+        # NOTE: We do NOT cancel open orders — they survive restarts.
+        # The next startup will reconcile fills and resume grid state.
+
+        await self.order_manager.stop()
+        await self.data_engine.stop()
+
+        # Final snapshot
+        self.ledger.take_snapshot()
+
+        # Summary
+        elapsed = time.time() - self._start_time if self._start_time else 0
+        logger.info(f"Session summary: {self._tick_count} ticks, "
+                     f"{self._signal_count} signals, {elapsed:.0f}s runtime")
+        stats = self.ledger.get_trade_statistics()
+        logger.info(f"Trade stats: {stats}")
+        await self.exchange_client.close()
+        self.ledger.close()
+        logger.info("Trading system stopped.")
+
+    # ------------------------------------------------------------------
+    # Main Event Loop
+    # ------------------------------------------------------------------
+
+    async def _main_loop(self):
+        """
+        Core tick loop — the central nervous system.
+
+        Each tick for each symbol:
+            1. Get latest OHLCV data
+            2. Compute indicators
+            3. Score regime
+            4. Generate strategy signal
+            5. Validate state machine transition
+            6. Validate risk
+            7. Dispatch to execution
+            8. Record in ledger
+        """
+        symbols = self.app_config.trading.symbols
+        tick_interval = self._get_tick_interval_seconds()
+        self._last_tick_time = time.time()
+
+        # Watchdog: independent task warns if main loop stalls
+        watchdog_task = asyncio.create_task(self._watchdog(tick_interval))
+
+        while self.running:
+            try:
+                for symbol in symbols:
+                    try:
+                        await asyncio.wait_for(
+                            self._process_symbol_tick(symbol),
+                            timeout=30.0,
+                        )
+                    except asyncio.TimeoutError:
+                        logger.error(f"Tick timed out for {symbol} after 30s — skipping")
+                    except Exception as e:
+                        logger.exception(f"Error in tick for {symbol}: {e}")
+
+                self._tick_count += 1
+                self._last_tick_time = time.time()
+
+                # Minutely order summary: clean table every 60s
+                now = time.time()
+                if not hasattr(self, '_last_summary_time'):
+                    self._last_summary_time = 0.0
+                if now - self._last_summary_time >= 60:
+                    self._last_summary_time = now
+                    await self._print_order_summary()
+
+                # Log every tick for full visibility
+                await self._log_status_async()
+
+                if self._tick_count % 60 == 0:
+                    await asyncio.to_thread(self.ledger.take_snapshot)
+                    self.risk_guard.update_peak_equity()
+
+                # Split sleep into 1-second chunks (Windows event-loop stability)
+                remaining = tick_interval
+                while remaining > 0 and self.running:
+                    await asyncio.sleep(1.0)
+                    remaining -= 1.0
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.exception(f"Error in main loop: {e}")
+                remaining = tick_interval
+                while remaining > 0 and self.running:
+                    await asyncio.sleep(1.0)
+                    remaining -= 1.0
+
+    async def _process_symbol_tick(self, symbol: str):
+        """
+        Process one tick for one symbol: data → indicators → regime → signal.
+        """
+        live_eq = await self._get_equity_async()
+        # Dynamically scale grid budget to live equity (flexible for $100 or $100k)
+        if live_eq > 0:
+            self.grid_strategy.total_capital = live_eq * self.grid_capital_pct
+
+        # ---- HARD EQUITY STOP-LOSS ----
+        if hasattr(self, '_initial_equity') and self._initial_equity > 0:
+            stop_line = self._initial_equity * (1 - self._equity_stop_pct / 100)
+            if live_eq > 0 and live_eq <= stop_line:
+                logger.error(
+                    f"🛑 EQUITY STOP-LOSS TRIGGERED! "
+                    f"${live_eq:.2f} <= ${stop_line:.2f} "
+                    f"(-{(1 - live_eq/self._initial_equity)*100:.1f}%)"
+                )
+                try:
+                    await self.exchange_client.cancel_all_orders(symbol)
+                except Exception:
+                    pass
+                self.state_machine.emergency(reason="equity_stop_loss")
+                self.running = False
+                return
+
+        # 0. Data freshness — warn if WebSocket data is stale, but continue
+        data_age = self.data_engine.get_data_age(symbol)
+        max_stale = self._get_tick_interval_seconds() * 3
+        grace_period = self._get_tick_interval_seconds() * 3
+        runtime = time.time() - self._start_time if self._start_time else 0
+        if runtime > grace_period and data_age > max_stale:
+            age_str = f"{data_age:.0f}s" if data_age != float("inf") else "never"
+            logger.warning(
+                f"WebSocket data stale for {symbol}: {age_str} (limit={max_stale:.0f}s). "
+                f"Proceeding with cached data."
+            )
+
+        # 1. Get latest OHLCV data (primary interval for grid + regime)
+        ohlcv = await self.data_engine.get_ohlcv(symbol, interval=self.primary_interval)
+        if len(ohlcv) < 30:
+            return
+
+        # 2. Compute indicators
+        indicators = compute_all(symbol, ohlcv)
+        if indicators.atr <= 0 or indicators.close <= 0:
+            return
+
+        # 3. Score regime
+        regime_result = self.regime_detector.detect(
+            ohlcv=ohlcv,
+            current_regime=self._current_regime.get(symbol, MarketRegime.RANGING),
+            adx=indicators.adx,
+            plus_di=indicators.plus_di,
+            minus_di=indicators.minus_di,
+            ema_fast=indicators.ema_fast,
+            ema_slow=indicators.ema_slow,
+            macd_hist=indicators.macd_hist,
+            atr=indicators.atr,
+            volume=indicators.volume,
+        )
+        self._current_regime[symbol] = regime_result.regime
+
+        # 3b. Macro trend filter (1h EMA50 vs EMA200 + EMA200 slope)
+        macro_trend = MacroTrend.NEUTRAL
+        macro_ema_slow_val = 0.0
+        macro_ema200_rising = True
+        if self.macro_cfg.enabled:
+            try:
+                macro_ohlcv = await self.data_engine.get_ohlcv(
+                    symbol, interval=self.macro_cfg.interval
+                )
+                if len(macro_ohlcv) >= self.macro_cfg.ema_slow:
+                    m_closes = [c["close"] for c in macro_ohlcv]
+                    m_fast_series = compute_ema(m_closes, self.macro_cfg.ema_fast)
+                    m_slow_series = compute_ema(m_closes, self.macro_cfg.ema_slow)
+                    macro_ema_slow_val = m_slow_series[-1]
+                    if len(m_slow_series) > 24:
+                        macro_ema200_rising = m_slow_series[-1] > m_slow_series[-25]
+                    macro_trend = classify_macro_trend(
+                        m_closes[-1], m_fast_series[-1], macro_ema_slow_val
+                    )
+            except Exception as e:
+                logger.debug(f"Macro filter fallback to NEUTRAL for {symbol}: {e}")
+        self._macro_trend[symbol] = macro_trend
+
+        # 4. Generate strategy signals — grid ALWAYS, trend INDEPENDENTLY
+        grid_signal: Optional[StrategySignal] = None
+        trend_signal: Optional[StrategySignal] = None
+        is_ranging = regime_result.is_ranging
+        sym_info = self.exchange_client.get_symbol_info(symbol)
+        min_notional = float(sym_info.min_notional)
+
+        # Dynamically scale available grid budget (total grid allocation minus held grid inventory)
+        if live_eq > 0:
+            try:
+                pending_grid = self._ledger_get_pending_tp_fills(symbol)
+                grid_inv_val = sum(
+                    float(f.get("buy_qty", 0.0)) * indicators.close for f in pending_grid
+                )
+            except Exception:
+                grid_inv_val = 0.0
+            self.grid_strategy.total_capital = max(
+                0.0, live_eq * self.grid_capital_pct - grid_inv_val
+            )
+
+        # ---- GRID (always running on primary_interval, gated by macro filter) ----
+        current_grid = self._grid_configs.get(symbol)
+
+        # Stop-loss check first (FIXED: calls .emergency(), not nonexistent .emergency_stop())
+        if current_grid is not None:
+            if self.grid_strategy.check_stop_loss(indicators.close, current_grid):
+                logger.error(
+                    f"⛔ GRID STOP-LOSS triggered for {symbol}! "
+                    f"Price {indicators.close:.5f} <= {current_grid.stop_loss_price:.5f}"
+                )
+                grid_signal = self.grid_strategy.generate_stop_signal(
+                    current_grid, reason="stop_loss"
+                )
+                self._grid_configs.pop(symbol, None)
+                self.state_machine.emergency(reason=f"grid_stop_loss:{symbol}")
+
+        # ---- Macro-bear protection (two-tier: pause buys on BEAR; liquidate only on deep bear) ----
+        macro_bear = (
+            self.macro_cfg.enabled
+            and self.macro_cfg.pause_grid_in_bear
+            and macro_trend == MacroTrend.BEAR
+        )
+        was_macro_paused = self._macro_paused_grid.get(symbol, False)
+        if macro_bear:
+            depth_pct = self.macro_cfg.bear_exit_depth_pct
+            deep_bear_liq = (
+                self.macro_cfg.close_grid_in_bear
+                and not self._macro_liquidated.get(symbol, False)
+                and (
+                    depth_pct <= 0.0
+                    or (
+                        macro_ema_slow_val > 0
+                        and indicators.close <= macro_ema_slow_val * (1.0 - depth_pct / 100.0)
+                    )
+                )
+            )
+            if not was_macro_paused:
+                logger.warning(
+                    f"🐻 Macro BEAR detected for {symbol} ({self.macro_cfg.interval} "
+                    f"EMA{self.macro_cfg.ema_fast} < EMA{self.macro_cfg.ema_slow}). "
+                    f"Pausing new grid buys (deep-bear exit threshold={depth_pct:.1f}% below EMA200)."
+                )
+                self._macro_paused_grid[symbol] = True
+                if grid_signal is None and not deep_bear_liq:
+                    # Tier 1: cancel resting BUY orders only, let existing TP sells fill naturally
+                    if current_grid is not None:
+                        grid_signal = self.grid_strategy.generate_stop_signal(
+                            current_grid, reason="macro_bear_pause"
+                        )
+                        grid_signal.metadata["liquidate_inventory"] = False
+                        self._grid_configs.pop(symbol, None)
+                        current_grid = None
+            if grid_signal is None and deep_bear_liq:
+                # Tier 2: price broke deep below EMA200 -> liquidate grid inventory
+                logger.warning(
+                    f"🐻 Deep BEAR liquidation for {symbol}: price {indicators.close:.5f} "
+                    f"<= EMA200×(1-{depth_pct:.1f}%)"
+                )
+                self._macro_liquidated[symbol] = True
+                if current_grid is not None:
+                    grid_signal = self.grid_strategy.generate_stop_signal(
+                        current_grid, reason="macro_bear"
+                    )
+                    grid_signal.metadata["liquidate_inventory"] = True
+                    self._grid_configs.pop(symbol, None)
+                    current_grid = None
+                else:
+                    grid_signal = StrategySignal(
+                        action=SignalAction.STOP_GRID,
+                        symbol=symbol,
+                        confidence=1.0,
+                        metadata={
+                            "grid_id": "",
+                            "reason": "macro_bear",
+                            "liquidate_inventory": True,
+                        },
+                        source="GridStrategy",
+                    )
+        elif was_macro_paused:
+            logger.info(f"✓ Macro BEAR cleared for {symbol} ({macro_trend.value}) — resuming grid")
+            self._macro_paused_grid[symbol] = False
+            self._macro_liquidated[symbol] = False
+            current_grid = None  # force fresh deployment
+
+        # ---- Consecutive buy circuit breaker ----
+        cb_triggered = self.order_manager._consecutive_buys >= self.order_manager._consecutive_buy_limit
+        if cb_triggered and current_grid is not None:
+            logger.warning(
+                f"🛑 CIRCUIT BREAKER: {self.order_manager._consecutive_buys} consecutive buys. "
+                f"Pausing new grid buys — possible one-sided market."
+            )
+
+        # ---- Trend gate (per-symbol): pause new grid buys in strong trends ----
+        strong_trend = regime_result.is_trending and regime_result.confidence > 0.80
+        was_trending = self._trend_paused_grid.get(symbol, False)
+        if strong_trend and not was_trending and current_grid is not None:
+            logger.warning(
+                f"⚠ Strong trend detected for {symbol} (conf={regime_result.confidence:.2f}). "
+                f"Pausing new grid buys — trend strategy takes over."
+            )
+            self._trend_paused_grid[symbol] = True
+        elif not strong_trend and was_trending:
+            logger.info(f"✓ Trend subsided for {symbol} — resuming grid")
+            self._trend_paused_grid[symbol] = False
+            current_grid = None  # force fresh deployment
+
+        if grid_signal is None:
+            grid_frozen = (macro_bear or strong_trend or cb_triggered)
+            if grid_frozen:
+                pass  # hold or stay flat, don't deploy new buys
+            elif current_grid is None and self.grid_strategy.total_capital >= min_notional:
+                ref_price = self.grid_strategy.compute_rebalance_price(ohlcv)
+                current_grid = self.grid_strategy.compute_grid(
+                    reference_price=ref_price, symbol=symbol,
+                    atr=indicators.atr, is_ranging=is_ranging,
+                    min_notional=min_notional,
+                )
+                self._grid_configs[symbol] = current_grid
+                grid_signal = self.grid_strategy.generate_signal(current_grid)
+                logger.info(
+                    f" Grid deployed: {symbol} {len(current_grid.buy_levels)} buy lvls "
+                    f"@ {ref_price:.5f} sl={current_grid.stop_loss_price:.5f}"
+                )
+                self.state_machine.activate_grid()
+
+            elif current_grid is not None and (
+                self.grid_strategy.check_rebalance(indicators.close, current_grid)
+                or (self._tick_count > 0 and self._tick_count % 144 == 0)
+            ) and self.grid_strategy.total_capital >= min_notional:
+                if self._tick_count > 0 and self._tick_count % 144 == 0:
+                    logger.info(f"  Periodic grid rebuild (tick #{self._tick_count})")
+                ref_price = self.grid_strategy.compute_rebalance_price(ohlcv)
+                new_grid = self.grid_strategy.compute_grid(
+                    reference_price=ref_price, symbol=symbol,
+                    atr=indicators.atr, is_ranging=is_ranging,
+                    min_notional=min_notional,
+                )
+                self._grid_configs[symbol] = new_grid
+                grid_signal = self.grid_strategy.generate_signal(new_grid)
+                logger.info(
+                    f" Grid rebalanced: {symbol} @ {ref_price:.5f} "
+                    f"({len(new_grid.buy_levels)} buy lvls)"
+                )
+
+        # ---- TREND (decoupled 1h trend_interval; active positions ALWAYS monitored!) ----
+        trend_state = self._trend_states.get(symbol, TrendState.flat(symbol))
+        if trend_state.is_active and indicators.close > trend_state.highest_price:
+            trend_state.highest_price = indicators.close
+        trend_cooldown = self._tick_count < 30
+        should_eval_trend = trend_state.is_active or (not trend_cooldown)
+        if should_eval_trend:
+            trend_ohlcv = (
+                await self.data_engine.get_ohlcv(symbol, interval=self.trend_interval)
+                if self.trend_interval != self.primary_interval
+                else ohlcv
+            )
+            if len(trend_ohlcv) >= 30:
+                t_ind = compute_all(symbol, trend_ohlcv)
+                if t_ind.atr > 0 and t_ind.close > 0:
+                    trend_capital = live_eq * self.trend_capital_pct
+                    macro_bull = (
+                        (macro_trend == MacroTrend.BULL)
+                        if self.macro_cfg.enabled
+                        else None
+                    )
+                    if (
+                        macro_bull
+                        and self.app_config.strategy.trend_following.require_ema200_rising
+                        and not macro_ema200_rising
+                    ):
+                        macro_bull = False
+                    raw_trend = self.trend_strategy.evaluate(
+                        symbol=symbol,
+                        current_price=indicators.close,  # latest mark price for stops
+                        ema_fast_val=t_ind.ema_fast,
+                        ema_slow_val=t_ind.ema_slow,
+                        macd_hist=t_ind.macd_hist,
+                        atr=t_ind.atr,
+                        current_state=trend_state,
+                        capital=trend_capital,
+                        adx=t_ind.adx,
+                        macro_bullish=macro_bull,
+                    )
+                    if raw_trend is not None:
+                        if raw_trend.action == SignalAction.START_TREND and not trend_state.is_active:
+                            trend_signal = raw_trend
+                        elif raw_trend.action in (
+                            SignalAction.STOP_TREND,
+                            SignalAction.MODIFY_POSITION,
+                        ) and trend_state.is_active:
+                            trend_signal = raw_trend
+
+        # 5. Route signals — trend takes priority if both fire
+        if trend_signal is not None:
+            await self._route_signal(trend_signal)
+        if grid_signal is not None:
+            await self._route_signal(grid_signal)
+
+    async def _route_signal(self, signal: StrategySignal):
+        """
+        Route a signal through the risk guard and (if approved) to execution.
+        """
+        self._signal_count += 1
+
+        if signal.is_expired():
+            logger.debug(f"Discarded expired signal: {signal}")
+            return
+
+        # --- Risk Check ---
+        verdict = self.risk_guard.check_signal(signal)
+        if verdict.verdict == Verdict.BLOCKED:
+            logger.warning(f" SIGNAL BLOCKED by risk: {verdict.reason}")
+            return
+
+        # --- Dispatch ---
+        modified_params = verdict.modified_params if verdict.verdict == Verdict.MODIFIED else None
+        if modified_params:
+            logger.info(f"Signal modified by risk: {verdict.reason}")
+
+        try:
+            tracked_orders = await self.order_manager.dispatch_signal(signal, modified_params)
+            logger.info(
+                f"Dispatched signal {signal.signal_id}: "
+                f"{signal.action.value} {signal.symbol} → {len(tracked_orders)} orders"
+            )
+            if signal.action == SignalAction.START_GRID and len(tracked_orders) > 0:
+                self.order_manager.grid_active = True
+                self.order_manager.grid_deployed_at = time.time()
+
+            # Update strategy state based on dispatch result
+            if signal.action == SignalAction.START_TREND and len(tracked_orders) > 0:
+                fill_price = signal.metadata.get("entry_price", 0.0)
+                old_state = self._trend_states.get(signal.symbol, TrendState.flat(signal.symbol))
+                new_state = self.trend_strategy.update_state(old_state, signal, fill_price)
+                self._trend_states[signal.symbol] = new_state
+
+            elif signal.action == SignalAction.MODIFY_POSITION:
+                old_state = self._trend_states.get(signal.symbol, TrendState.flat(signal.symbol))
+                if old_state.is_active:
+                    self._trend_states[signal.symbol] = self.trend_strategy.update_state(
+                        old_state, signal, signal.metadata.get("current_price", old_state.entry_price)
+                    )
+
+            elif signal.action == SignalAction.STOP_TREND:
+                self._trend_states[signal.symbol] = TrendState.flat(signal.symbol)
+                pnl = signal.metadata.get("pnl_pct", 0.0)
+                self.risk_guard.register_trade_result(pnl)
+
+            elif signal.action == SignalAction.STOP_GRID:
+                self._grid_configs.pop(signal.symbol, None)
+
+        except Exception as e:
+            logger.error(f"Failed to dispatch signal {signal.signal_id}: {e}")
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
+    async def _watchdog(self, tick_interval: float) -> None:
+        """Independent watchdog: logs if main loop hasn't ticked for 2× interval."""
+        while self.running:
+            remaining = tick_interval * 2
+            while remaining > 0 and self.running:
+                await asyncio.sleep(1.0)
+                remaining -= 1.0
+            if not self.running:
+                break
+            elapsed = time.time() - self._last_tick_time
+            if elapsed > tick_interval * 2:
+                logger.error(
+                    f"WATCHDOG: Main loop stalled! {elapsed:.0f}s since last tick "
+                    f"(tick_interval={tick_interval}s, tick_count={self._tick_count})"
+                )
+
+    def _get_tick_interval_seconds(self) -> float:
+        """Convert primary interval string to seconds."""
+        interval = self.config.get("data", {}).get("primary_interval", "5m")
+        unit = interval[-1]
+        value = int(interval[:-1])
+        multipliers = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+        return value * multipliers.get(unit, 60)
+
+    async def _print_order_summary(self):
+        """Print a clean minutely summary: open orders table + real P&L."""
+        try:
+            # Fetch open orders and account from exchange
+            orders = await self.exchange_client.get_open_orders()
+            balances = await self.exchange_client.get_balances()
+
+            buys = []
+            sells = []
+            for o in orders:
+                if o.get("side") == "BUY":
+                    buys.append((float(o["price"]), float(o["origQty"])))
+                else:
+                    sells.append((float(o["price"]), float(o["origQty"])))
+
+            buys.sort(key=lambda x: x[0], reverse=True)
+            sells.sort(key=lambda x: x[0])
+
+            # Real equity from exchange
+            usdt = sum(b.total for b in balances if b.asset == "USDT")
+            equity = usdt
+            for sym in self.config["trading"]["symbols"]:
+                try:
+                    px = await self.exchange_client.get_ticker_price(sym)
+                except Exception:
+                    px = 0
+                base = sym.replace("USDT", "")
+                qty = sum(b.total for b in balances if b.asset == base)
+                equity += qty * px
+
+            initial = getattr(self, '_initial_equity', 0.0)
+            if initial <= 0:
+                initial = float(self.config["trading"].get("fallback_equity", 12))
+            pnl = equity - initial
+            pnl_pct = pnl / initial * 100 if initial > 0 else 0.0
+
+            # Build table
+            lines = []
+            lines.append("")
+            lines.append("┌──────────────────────────────────────────────────┐")
+            lines.append("│              ORDER SUMMARY (60s)                 │")
+            lines.append("├─────────────────┬────────────────────────────────┤")
+            lines.append(f"│ {'BUY orders':<15} │ {'SELL orders':<30} │")
+            lines.append("├─────────────────┼────────────────────────────────┤")
+            max_rows = max(len(buys), len(sells), 1)
+            for i in range(max_rows):
+                buy_str = f"{buys[i][1]:.0f} @ {buys[i][0]:.5f}" if i < len(buys) else ""
+                sell_str = f"{sells[i][1]:.0f} @ {sells[i][0]:.5f}" if i < len(sells) else ""
+                lines.append(f"│ {buy_str:<15} │ {sell_str:<30} │")
+            lines.append("├─────────────────┴────────────────────────────────┤")
+            lines.append(f"│ Equity: ${equity:.4f}  |  P&L: {pnl:+.4f} ({pnl_pct:+.2f}%)  │")
+            lines.append("└──────────────────────────────────────────────────┘")
+            for line in lines:
+                logger.info(line)
+        except Exception as e:
+            logger.debug(f"Order summary failed: {e}")
+
+    async def _log_status_async(self):
+        """Log current system status with live exchange equity."""
+        sm = self.state_machine.snapshot()
+        equity = await self._get_equity_async()
+        positions = len(self.ledger.get_all_positions())
+        risk = self.risk_guard.get_risk_summary()
+
+        logger.info(
+            f"TICK #{self._tick_count} | State: {sm.state} | "
+            f"Equity: ${equity:,.2f} | Positions: {positions} | "
+            f"DD: {risk['drawdown_pct']:.1f}% | "
+            f"Signals: {self._signal_count}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Entry Point
+# ---------------------------------------------------------------------------
+
+async def main():
+    """Application entry point."""
+    config = load_config()
+    system = TradingSystem(config)
+
+    # Graceful shutdown on signals (Unix only; Windows raises NotImplementedError)
+    loop = asyncio.get_running_loop()
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, lambda: asyncio.create_task(system.stop()))
+    except NotImplementedError:
+        # Windows: asyncio signal handlers not supported. Ctrl+C still works.
+        pass
+
+    try:
+        await system.start()
+    except KeyboardInterrupt:
+        logger.info("Keyboard interrupt received")
+    except Exception as e:
+        logger.exception(f"Fatal error: {e}")
+    finally:
+        await system.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
